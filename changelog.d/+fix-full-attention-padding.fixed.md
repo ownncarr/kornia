@@ -1,0 +1,1 @@
+LoFTR's existing `FullAttention` primitive returns zero for padded queries and queries with no valid keys, avoiding NaN outputs and gradients. Query-only and key-only validity masks are respected independently. This experimental fork change does not establish full-attention support for LoFTR; the upstream scope decision in #7153 remains deferred.

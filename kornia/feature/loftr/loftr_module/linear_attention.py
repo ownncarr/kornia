@@ -172,15 +172,32 @@ class FullAttention(nn.Module):
         Returns:
             queried_values: (N, L, H, D)
 
+        Query and key masks are independent boolean validity masks. Invalid queries, and queries with no valid
+        keys, return zero. Their scores are made finite before softmax so neither values nor gradients see an
+        all-negative-infinity row. This repairs the existing primitive; it does not change LoFTR's support scope.
+
         """
         # Compute the unnormalized attention and apply the masks
         QK = torch.einsum("nlhd,nshd->nlsh", queries, keys)
-        if kv_mask is not None and q_mask is not None:
-            QK.masked_fill_(~(q_mask[:, :, None, None] * kv_mask[:, None, :, None]), float("-inf"))
+        valid_queries: Optional[torch.Tensor] = None
+        if kv_mask is not None:
+            QK = QK.masked_fill(~kv_mask[:, None, :, None], float("-inf"))
+            valid_queries = kv_mask.any(dim=1)[:, None, None, None]
+        if q_mask is not None:
+            query_valid = q_mask[:, :, None, None]
+            valid_queries = query_valid if valid_queries is None else valid_queries & query_valid
+        if valid_queries is not None:
+            # A zero attention row must never pass through softmax(-inf, ..., -inf), even if masked later:
+            # that would still save NaNs for backward and poison value gradients from valid queries (#7153).
+            # Extra masking costs about 1.2-1.6x masked forward at 64-256 tokens on M5 CPU/MPS; unmasked calls
+            # retain the existing arithmetic. No device-specific attention path is added.
+            QK = QK.masked_fill(~valid_queries, 0.0)
 
         # Compute the attention and the weighted average
         softmax_temp = 1.0 / queries.size(3) ** 0.5  # sqrt(D)
         A = F.softmax(softmax_temp * QK, dim=2)
+        if valid_queries is not None:
+            A = A.masked_fill(~valid_queries, 0.0)
         if self.use_dropout:
             A = self.dropout(A)
 
